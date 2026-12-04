@@ -164,6 +164,18 @@ def get_sequence_group_from_name(name):
     return "NA"
 
 
+def parse_hor_name_interval(name):
+    stv, rest = name.split("::", 1)
+    chrom, coords = rest.split(":", 1)
+    start, end = coords.split("-", 1)
+    return stv, chrom, int(start), int(end)
+
+
+def coord_sort_key(name):
+    _, chrom, start, end = parse_hor_name_interval(name)
+    return chrom, start, end, name
+
+
 def sort_group_labels(group_labels):
     def sort_key(group_label):
         return (0, int(group_label)) if group_label.isdigit() else (1, group_label)
@@ -349,9 +361,10 @@ def get_dendrogram_leaf_order(linkage_matrix):
     return dendr["leaves"][::-1]
 
 
-def build_mutation_image(alignment_list, hor_names_sorted, verbose):
+def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width=1):
     """
     Render mutation/gap matrix once as an RGB image in fixed dendrogram order.
+    Each mutation is widened symmetrically to mutation_width alignment columns.
     Reuse this image for all k.
     """
     consensus = get_consensus(alignment_list)
@@ -383,6 +396,19 @@ def build_mutation_image(alignment_list, hor_names_sorted, verbose):
 
         for start, end in find_dash_ranges(hor_seq):
             img[seq_index, start:end + 1, :] = nucl_colors_dict_bright["-"]
+
+    if mutation_width > 1:
+        radius = mutation_width // 2
+        original_img = img.copy()
+        for offset in range(-radius, radius + 1):
+            source_start = max(0, -offset)
+            source_end = min(len_seq, len_seq - offset)
+            target_start = source_start + offset
+            target_end = source_end + offset
+            source = original_img[:, source_start:source_end, :]
+            colored = np.any(source != 1, axis=2)
+            target = img[:, target_start:target_end, :]
+            target[colored] = source[colored]
 
     return img, consensus
 
@@ -423,6 +449,87 @@ def draw_track_panel(ax, hor_names, names_and_group, cluster_id_to_color):
     ax.get_xaxis().set_visible(False)
 
 
+def parse_bed_color(fields, fallback_color):
+    if len(fields) >= 9:
+        rgb_fields = fields[8].split(",")
+        if len(rgb_fields) == 3:
+            try:
+                rgb = tuple(int(value) for value in rgb_fields)
+            except ValueError:
+                return fallback_color
+            if all(0 <= value <= 255 for value in rgb):
+                return tuple(value / 255 for value in rgb)
+    return fallback_color
+
+
+def read_bed_tracks(bed_files):
+    if not bed_files:
+        return []
+
+    cmap = plt.get_cmap("tab20")
+    tracks = []
+    for bed_index, bed_file in enumerate(bed_files):
+        intervals_by_chrom = {}
+        fallback_color = cmap(bed_index % cmap.N)
+
+        with open(bed_file) as f:
+            for line_number, line in enumerate(f, start=1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+
+                fields = line.split()
+                if len(fields) < 3:
+                    raise ValueError(f"Bad BED line {line_number} in {bed_file}: expected at least 3 fields")
+
+                try:
+                    start = int(fields[1])
+                    end = int(fields[2])
+                except ValueError as exc:
+                    raise ValueError(f"Bad BED coordinates on line {line_number} in {bed_file}") from exc
+
+                chrom = fields[0]
+                color = parse_bed_color(fields, fallback_color)
+                intervals_by_chrom.setdefault(chrom, []).append((start, end, color))
+
+        for chrom in intervals_by_chrom:
+            intervals_by_chrom[chrom].sort(key=lambda x: (x[0], x[1]))
+
+        tracks.append((Path(bed_file).name, intervals_by_chrom))
+
+    return tracks
+
+
+def get_bed_track_color(name, bed_track):
+    _, chrom, start, end = parse_hor_name_interval(name)
+    for bed_start, bed_end, color in bed_track.get(chrom, []):
+        if bed_start < end and bed_end > start:
+            return color
+    return (1, 1, 1, 0)
+
+
+def draw_bed_track_panel(ax, hor_names, bed_track):
+    n_seq = len(hor_names)
+
+    for i, name in enumerate(hor_names):
+        color = get_bed_track_color(name, bed_track)
+        y_position = n_seq - (i + 1)
+        ax.add_patch(
+            Rectangle(
+                xy=(0, y_position),
+                width=1,
+                height=1,
+                facecolor=color,
+                edgecolor="none",
+            )
+        )
+
+    ax.set_ylim([0, n_seq])
+    ax.set_xlim([0, 1])
+    ax.get_xaxis().set_visible(False)
+    ax.get_yaxis().set_visible(False)
+
+
 def draw_leaf_tip_group_markers(ax, dendr, hor_names, group_to_color):
     xlim = ax.get_xlim()
     marker_width = abs(xlim[0] - xlim[1]) * 0.2
@@ -446,7 +553,9 @@ def draw_leaf_tip_group_markers(ax, dendr, hor_names, group_to_color):
 
 
 def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clust, output_prefix, verbose,
-                     mutation_img=None, leaf_order_top_to_bottom=None, sequence_group_colors=None):
+                     mutation_img=None, leaf_order_top_to_bottom=None, sequence_group_colors=None,
+                     coord_mutation_img=None, coord_hor_names=None, coord_bed_tracks=None,
+                     plot_coord_mutations=False, mutation_width=1):
     output_base, out_dirs = prepare_output_paths(output_prefix)
     if verbose:
         print(datetime.now(), "plotting1")
@@ -488,7 +597,7 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
     if mutation_img is None or leaf_order_top_to_bottom is None:
         leaf_order_top_to_bottom = get_dendrogram_leaf_order(linkage_matrix)
         hor_names_sorted = [hor_names[i] for i in leaf_order_top_to_bottom]
-        mutation_img, _ = build_mutation_image(alignment_list, hor_names_sorted, verbose)
+        mutation_img, _ = build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width)
 
     draw_mutation_panel(ax[1], mutation_img)
     draw_track_panel(ax[2], hor_names, names_and_group, cluster_id_to_color)
@@ -497,6 +606,38 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
     png_path = out_dirs["pngs"] / f"{output_base}_clade_plot.png"
     plt.savefig(png_path, bbox_inches="tight", dpi=700)
     plt.close()
+
+    if plot_coord_mutations:
+        if coord_hor_names is None:
+            coord_hor_names = sorted(hor_names, key=coord_sort_key)
+        if coord_mutation_img is None:
+            coord_mutation_img, _ = build_mutation_image(alignment_list, coord_hor_names, verbose, mutation_width)
+
+        bed_tracks = coord_bed_tracks or []
+        n_tracks = 3 + len(bed_tracks)
+        width_ratios = [5, 25, 1] + [1] * len(bed_tracks)
+        fig, ax = plt.subplots(1, n_tracks, figsize=(15 + len(bed_tracks), 10), gridspec_kw={"width_ratios": width_ratios})
+
+        dendrogram(
+            linkage_matrix,
+            truncate_mode="none",
+            color_threshold=0,
+            above_threshold_color="black",
+            link_color_func=link_color_func,
+            no_labels=True,
+            orientation="left",
+            ax=ax[0],
+        )
+        draw_mutation_panel(ax[1], coord_mutation_img)
+        draw_track_panel(ax[2], coord_hor_names, names_and_group, cluster_id_to_color)
+        set_y_tick_labels(ax[2], [[name, alignment_dict[name]] for name in coord_hor_names], plot_seq_names=True)
+
+        for track_index, (_, bed_track) in enumerate(bed_tracks, start=3):
+            draw_bed_track_panel(ax[track_index], coord_hor_names, bed_track)
+
+        png_path = out_dirs["pngs"] / f"{output_base}_coord_plot.png"
+        plt.savefig(png_path, bbox_inches="tight", dpi=700)
+        plt.close()
 
     # write bed
     bed_path = out_dirs["beds"] / f"{output_base}_horhap.bed"
@@ -612,10 +753,33 @@ def main():
         help="Optional TSV with sequence group colors: group<TAB>r,g,b. Used for the dendrogram leaf-tip track.",
     )
 
+    parser.add_argument(
+        "--plot_coord_mutations",
+        action="store_true",
+        help="Also write a coordinate-sorted mutation plot with the horhap color bar.",
+    )
+
+    parser.add_argument(
+        "--coord_bed",
+        action="append",
+        default=[],
+        help="Optional BED file to plot as an extra right-side track on the coordinate-sorted mutation plot. Can be used multiple times.",
+    )
+
+    parser.add_argument(
+        "--mutation_width",
+        type=int,
+        default=1,
+        help="Width of plotted mutations in alignment columns (positive odd integer; default: 1).",
+    )
+
     parser.add_argument("-q", "--quiet", action="store_true", help="Turn off logs (verbosity ON by default)")
 
     args = parser.parse_args()
     verbose = not args.quiet
+
+    if args.mutation_width < 1 or args.mutation_width % 2 == 0:
+        parser.error("--mutation_width must be a positive odd integer")
 
     if verbose:
         print(datetime.now(), "started")
@@ -648,7 +812,21 @@ def main():
     leaf_order_top_to_bottom = get_dendrogram_leaf_order(linkage_matrix)
     hor_names = [i[0] for i in alignment_list]
     hor_names_sorted = [hor_names[i] for i in leaf_order_top_to_bottom]
-    mutation_img, _ = build_mutation_image(alignment_list, hor_names_sorted, verbose)
+    mutation_img, _ = build_mutation_image(
+        alignment_list, hor_names_sorted, verbose, args.mutation_width
+    )
+
+    coord_hor_names = None
+    coord_mutation_img = None
+    coord_bed_tracks = []
+    if args.plot_coord_mutations or args.coord_bed:
+        if verbose:
+            print(datetime.now(), "precomputing coordinate-sorted mutation matrix")
+        coord_hor_names = sorted(hor_names, key=coord_sort_key)
+        coord_mutation_img, _ = build_mutation_image(
+            alignment_list, coord_hor_names, verbose, args.mutation_width
+        )
+        coord_bed_tracks = read_bed_tracks(args.coord_bed)
 
     # plot maps of different k (2..20)
     #plot_maps_of_few_k(linkage_matrix, args.output_prefix, verbose)
@@ -667,6 +845,11 @@ def main():
             mutation_img=mutation_img,
             leaf_order_top_to_bottom=leaf_order_top_to_bottom,
             sequence_group_colors=args.sequence_group_colors,
+            coord_mutation_img=coord_mutation_img,
+            coord_hor_names=coord_hor_names,
+            coord_bed_tracks=coord_bed_tracks,
+            plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
+            mutation_width=args.mutation_width,
         )
 
     elif args.max_horhap_size:
@@ -700,6 +883,11 @@ def main():
             mutation_img=mutation_img,
             leaf_order_top_to_bottom=leaf_order_top_to_bottom,
             sequence_group_colors=args.sequence_group_colors,
+            coord_mutation_img=coord_mutation_img,
+            coord_hor_names=coord_hor_names,
+            coord_bed_tracks=coord_bed_tracks,
+            plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
+            mutation_width=args.mutation_width,
         )
 
     else:
@@ -717,6 +905,11 @@ def main():
                 mutation_img=mutation_img,
                 leaf_order_top_to_bottom=leaf_order_top_to_bottom,
                 sequence_group_colors=args.sequence_group_colors,
+                coord_mutation_img=coord_mutation_img,
+                coord_hor_names=coord_hor_names,
+                coord_bed_tracks=coord_bed_tracks,
+                plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
+                mutation_width=args.mutation_width,
             )
 
 
