@@ -52,6 +52,21 @@ def get_consensus(mfa):
     return consensus_seq
 
 
+
+def get_export_consensus(mfa):
+    """Build FASTA consensus, omitting columns whose most common symbol is a gap.
+
+    Ties follow Counter.most_common: the first encountered symbol wins.
+    """
+    consensus_seq = []
+    for nucl_index in range(len(mfa[0][1])):
+        cnt = Counter(seq[nucl_index] for _, seq in mfa)
+        consensus_nucleotide = cnt.most_common(1)[0][0]
+        if consensus_nucleotide != "-":
+            consensus_seq.append(consensus_nucleotide)
+    return "".join(consensus_seq)
+
+
 def find_dash_ranges(s):
     positions = np.where(np.array(list(s)) == "-")[0]
     if len(positions) == 0:
@@ -361,13 +376,17 @@ def get_dendrogram_leaf_order(linkage_matrix):
     return dendr["leaves"][::-1]
 
 
-def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width=1):
+def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width=1, hide_gaps=False):
     """
     Render mutation/gap matrix once as an RGB image in fixed dendrogram order.
     Each mutation is widened symmetrically to mutation_width alignment columns.
     Reuse this image for all k.
     """
-    consensus = get_consensus(alignment_list)
+    # Keep original column coordinates, including columns consisting only of gaps.
+    consensus = "".join(
+        next((base for base, _ in Counter(column).most_common() if base != "-"), "-")
+        for column in zip(*(seq for _, seq in alignment_list))
+    )
     alignment_dict = {i[0]: i[1] for i in alignment_list}
 
     n_seq = len(hor_names_sorted)
@@ -400,6 +419,10 @@ def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_wid
     if mutation_width > 1:
         radius = mutation_width // 2
         original_img = img.copy()
+        if hide_gaps:
+            keep_columns, _ = get_hidden_gap_regions(alignment_list)
+            # Hidden columns must not leave widened gray/color pixels behind.
+            original_img[:, ~keep_columns, :] = 1
         for offset in range(-radius, radius + 1):
             source_start = max(0, -offset)
             source_end = min(len_seq, len_seq - offset)
@@ -413,18 +436,65 @@ def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_wid
     return img, consensus
 
 
-def draw_mutation_panel(ax, mutation_img):
+def get_hidden_gap_regions(alignment_list):
+    """Return a display mask and one marker per run with >=50% gaps.
+
+    Marker positions are boundaries in the compressed alignment; opacity is
+    scaled nonlinearly from faint (alpha 0.1) at 50% to black at 100%,
+    with alpha ~0.35 at 95%. Marker size grows logarithmically with the
+    number of hidden alignment columns, from 5 to at most 9 points.
+    """
+    gap_counts = np.zeros(len(alignment_list[0][1]), dtype=np.int64)
+    for _, seq in alignment_list:
+        gap_counts += np.fromiter((base == "-" for base in seq), dtype=bool,
+                                  count=len(gap_counts))
+    frequencies = gap_counts / len(alignment_list)
+    hidden = frequencies >= 0.5
+    boundaries = np.diff(np.r_[False, hidden, False].astype(np.int8))
+    starts = np.flatnonzero(boundaries == 1)
+    ends = np.flatnonzero(boundaries == -1)
+    visible_before = np.r_[0, np.cumsum(~hidden)]
+    markers = []
+    for start, end in zip(starts, ends):
+        frequency = float(frequencies[start:end].mean())
+        scaled_frequency = np.clip((frequency - 0.5) / 0.5, 0.0, 1.0)
+        opacity = float(0.1 + 0.9 * scaled_frequency ** 12)
+        gap_length = int(end - start)
+        marker_size = float(5.0 + min(4.0, np.log10(gap_length) * 2.0))
+        markers.append((int(visible_before[start]), opacity, marker_size))
+    return ~hidden, markers
+
+
+def draw_mutation_panel(ax, mutation_img, gap_regions=None):
+    if gap_regions is not None:
+        keep_columns, markers = gap_regions
+        mutation_img = mutation_img[:, keep_columns, :]
+    else:
+        markers = []
     n_seq, len_seq = mutation_img.shape[:2]
-    ax.imshow(
-        mutation_img,
-        aspect="auto",
-        interpolation="nearest",
-        origin="upper",
-        extent=(0, len_seq, 0, n_seq),
-    )
-    ax.set_xlim([0, len_seq])
+    if len_seq:
+        ax.imshow(
+            mutation_img,
+            aspect="auto",
+            interpolation="nearest",
+            origin="upper",
+            extent=(0, len_seq, 0, n_seq),
+        )
+        ax.set_xlim([0, len_seq])
+    else:
+        # No image or placeholder column when the entire alignment is hidden.
+        ax.set_xlim([-0.5, 0.5])
+        ax.set_axis_off()
     ax.set_ylim([0, n_seq])
     ax.get_yaxis().set_visible(False)
+    for position, opacity, marker_size in markers:
+        ax.plot(position, 1.012, marker="v", markersize=marker_size, linestyle="none",
+                color="black", alpha=opacity, markeredgewidth=0,
+                transform=ax.get_xaxis_transform(), clip_on=False)
+    if gap_regions is not None:
+        ax.set_xlabel("Alignment position (gap columns hidden)")
+        if not len_seq:
+            ax.set_xticks([])
 
 
 def draw_track_panel(ax, hor_names, names_and_group, cluster_id_to_color):
@@ -555,7 +625,7 @@ def draw_leaf_tip_group_markers(ax, dendr, hor_names, group_to_color):
 def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clust, output_prefix, verbose,
                      mutation_img=None, leaf_order_top_to_bottom=None, sequence_group_colors=None,
                      coord_mutation_img=None, coord_hor_names=None, coord_bed_tracks=None,
-                     plot_coord_mutations=False, mutation_width=1):
+                     plot_coord_mutations=False, mutation_width=1, hide_gaps=False):
     output_base, out_dirs = prepare_output_paths(output_prefix)
     if verbose:
         print(datetime.now(), "plotting1")
@@ -597,9 +667,10 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
     if mutation_img is None or leaf_order_top_to_bottom is None:
         leaf_order_top_to_bottom = get_dendrogram_leaf_order(linkage_matrix)
         hor_names_sorted = [hor_names[i] for i in leaf_order_top_to_bottom]
-        mutation_img, _ = build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width)
+        mutation_img, _ = build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width, hide_gaps=hide_gaps)
 
-    draw_mutation_panel(ax[1], mutation_img)
+    gap_regions = get_hidden_gap_regions(alignment_list) if hide_gaps else None
+    draw_mutation_panel(ax[1], mutation_img, gap_regions)
     draw_track_panel(ax[2], hor_names, names_and_group, cluster_id_to_color)
     set_y_tick_labels(ax[2], alignment_list, plot_seq_names=True)
 
@@ -611,7 +682,7 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
         if coord_hor_names is None:
             coord_hor_names = sorted(hor_names, key=coord_sort_key)
         if coord_mutation_img is None:
-            coord_mutation_img, _ = build_mutation_image(alignment_list, coord_hor_names, verbose, mutation_width)
+            coord_mutation_img, _ = build_mutation_image(alignment_list, coord_hor_names, verbose, mutation_width, hide_gaps=hide_gaps)
 
         bed_tracks = coord_bed_tracks or []
         n_tracks = 3 + len(bed_tracks)
@@ -628,7 +699,7 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
             orientation="left",
             ax=ax[0],
         )
-        draw_mutation_panel(ax[1], coord_mutation_img)
+        draw_mutation_panel(ax[1], coord_mutation_img, gap_regions)
         draw_track_panel(ax[2], coord_hor_names, names_and_group, cluster_id_to_color)
         set_y_tick_labels(ax[2], [[name, alignment_dict[name]] for name in coord_hor_names], plot_seq_names=True)
 
@@ -671,7 +742,7 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
                 horhap_alignment.append([i_hor, alignment_dict[i_hor]])
 
         horhap_alignments[horhap] = horhap_alignment
-        horhap_consensuses[horhap] = get_consensus(horhap_alignment)
+        horhap_consensuses[horhap] = get_export_consensus(horhap_alignment)
 
         names_subset = [n for n, _ in horhap_alignment]
         horhap_divergence_values[horhap] = get_hohrhap_divergence_from_pdist(
@@ -773,6 +844,16 @@ def main():
         help="Width of plotted mutations in alignment columns (positive odd integer; default: 1).",
     )
 
+    parser.add_argument(
+        "--hide_gaps", "--hide-gaps",
+        action="store_true",
+        help="Hide plot columns with gaps in at least 50%% of sequences; mark each "
+             "consecutive hidden region with one triangle (nonlinear opacity: faint at "
+             "50%%, ~35%% opaque at 95%%, black at 100%%; size grows logarithmically "
+             "with gap length, from 5 to 9 points). "
+             "Only affects plots, not clustering or exported sequences.",
+    )
+
     parser.add_argument("-q", "--quiet", action="store_true", help="Turn off logs (verbosity ON by default)")
 
     args = parser.parse_args()
@@ -813,7 +894,7 @@ def main():
     hor_names = [i[0] for i in alignment_list]
     hor_names_sorted = [hor_names[i] for i in leaf_order_top_to_bottom]
     mutation_img, _ = build_mutation_image(
-        alignment_list, hor_names_sorted, verbose, args.mutation_width
+        alignment_list, hor_names_sorted, verbose, args.mutation_width, hide_gaps=args.hide_gaps
     )
 
     coord_hor_names = None
@@ -824,7 +905,7 @@ def main():
             print(datetime.now(), "precomputing coordinate-sorted mutation matrix")
         coord_hor_names = sorted(hor_names, key=coord_sort_key)
         coord_mutation_img, _ = build_mutation_image(
-            alignment_list, coord_hor_names, verbose, args.mutation_width
+            alignment_list, coord_hor_names, verbose, args.mutation_width, hide_gaps=args.hide_gaps
         )
         coord_bed_tracks = read_bed_tracks(args.coord_bed)
 
@@ -850,6 +931,7 @@ def main():
             coord_bed_tracks=coord_bed_tracks,
             plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
             mutation_width=args.mutation_width,
+            hide_gaps=args.hide_gaps,
         )
 
     elif args.max_horhap_size:
@@ -888,6 +970,7 @@ def main():
             coord_bed_tracks=coord_bed_tracks,
             plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
             mutation_width=args.mutation_width,
+            hide_gaps=args.hide_gaps,
         )
 
     else:
@@ -910,6 +993,7 @@ def main():
                 coord_bed_tracks=coord_bed_tracks,
                 plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
                 mutation_width=args.mutation_width,
+                hide_gaps=args.hide_gaps,
             )
 
 
