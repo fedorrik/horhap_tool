@@ -491,32 +491,80 @@ def draw_mutation_panel(ax, mutation_img, gap_regions=None):
         ax.plot(position, 1.012, marker="v", markersize=marker_size, linestyle="none",
                 color="black", alpha=opacity, markeredgewidth=0,
                 transform=ax.get_xaxis_transform(), clip_on=False)
-    if gap_regions is not None:
-        ax.set_xlabel("Alignment position (gap columns hidden)")
-        if not len_seq:
-            ax.set_xticks([])
 
 
-def draw_track_panel(ax, hor_names, names_and_group, cluster_id_to_color):
-    n_seq = len(hor_names)
-    one_nucl_height = 1
-    one_nucl_width = 1
+def create_plot_layout(hor_names, right_panel_track=False, right_panel_admixture=False,
+                       bed_tracks=None, right_panel_order=None):
+    """Create optional horizontal summary rows, grouped by assembly/chromosome."""
+    groups = {}
+    for name in sorted(hor_names, key=coord_sort_key):
+        _, chrom, start, end = parse_hor_name_interval(name)
+        groups.setdefault(chrom, []).append((start, end, name))
+    if right_panel_order:
+        ranks = {name: index for index, name in enumerate(dict.fromkeys(right_panel_order))}
+        groups = dict(sorted(groups.items(), key=lambda item: (ranks.get(item[0], len(ranks)), item[0])))
+    modes = (["track"] if right_panel_track else []) + (["admixture"] if right_panel_admixture else [])
+    bed_tracks = bed_tracks or []
+    row_height = 0.5 + (0.15 if len(modes) == 2 else 0) + (0.18 * len(bed_tracks) if right_panel_track else 0)
+    height = max(10, len(groups) * row_height) if modes else 10
+    fig = plt.figure(figsize=(19.5 if modes else 15, height))
+    grid = fig.add_gridspec(1, 3 if modes else 2,
+                           width_ratios=[5, 25, 10] if modes else [5, 25], wspace=0.04)
+    axes = [fig.add_subplot(grid[0, i]) for i in range(2)]
+    summary_axes = []
+    if modes:
+        rows = grid[0, 2].subgridspec(len(groups), 1, hspace=0.9)
+        for row_index, (chrom, intervals) in enumerate(groups.items()):
+            bars = rows[row_index, 0].subgridspec(
+                len(modes), 1, hspace=0.08,
+                height_ratios=[1 + len(bed_tracks) if mode == "track" else 1 for mode in modes])
+            for mode_index, mode in enumerate(modes):
+                ax = fig.add_subplot(bars[mode_index, 0])
+                if mode_index == 0:
+                    ax.set_title(chrom, fontsize=6, loc="left", pad=2)
+                summary_axes.append((ax, mode, chrom, intervals))
+    return fig, axes, summary_axes
 
-    for i, name in enumerate(hor_names):
-        group = names_and_group[name]
-        color = cluster_id_to_color[group]
-        y_position = n_seq - one_nucl_height * (i + 1)
-        ax.add_patch(
-            Rectangle(
-                xy=(0, y_position),
-                width=one_nucl_width,
-                height=one_nucl_height,
-                facecolor=color,
-            )
-        )
 
-    ax.set_ylim([0, n_seq])
-    ax.get_xaxis().set_visible(False)
+def draw_horizontal_summaries(summary_axes, names_and_group, cluster_id_to_color,
+                              bed_tracks=None):
+    """Track uses genomic BED coordinates; admixture uses HOR counts per cluster."""
+    bed_tracks = bed_tracks or []
+    for ax, mode, chrom, intervals in summary_axes:
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        if mode == "track":
+            start = min(i[0] for i in intervals)
+            end = max(i[1] for i in intervals)
+            for left, right, name in intervals:
+                ax.add_patch(Rectangle((left, 0), right - left, 0.8,
+                                      facecolor=cluster_id_to_color[names_and_group[name]],
+                                      edgecolor="none"))
+            for track_index, (_, bed_track) in enumerate(bed_tracks, start=1):
+                for left, right, color in bed_track.get(chrom, []):
+                    left, right = max(left, start), min(right, end)
+                    if right > left:
+                        ax.add_patch(Rectangle((left, -track_index), right - left, 0.8,
+                                              facecolor=color, edgecolor="none"))
+            ax.set_xlim(start, max(start + 1, end))
+            ax.set_ylim(-len(bed_tracks) - 0.1, 0.9)
+            if bed_tracks:
+                ax.set_yticks([0.4 - i for i in range(1, len(bed_tracks) + 1)])
+                ax.set_yticklabels([label for label, _ in bed_tracks], fontsize=5)
+                ax.tick_params(axis="y", length=0, pad=2)
+        else:
+            counts = Counter(names_and_group[name] for _, _, name in intervals)
+            left = 0.0
+            for cluster, color in cluster_id_to_color.items():
+                fraction = counts[cluster] / len(intervals)
+                if fraction:
+                    ax.add_patch(Rectangle((left, 0), fraction, 0.8,
+                                          facecolor=color, edgecolor="none"))
+                    left += fraction
+            ax.set_xlim(0, 1)
+            ax.set_ylim(-0.1, 0.9)
 
 
 def parse_bed_color(fields, fallback_color):
@@ -570,36 +618,6 @@ def read_bed_tracks(bed_files):
     return tracks
 
 
-def get_bed_track_color(name, bed_track):
-    _, chrom, start, end = parse_hor_name_interval(name)
-    for bed_start, bed_end, color in bed_track.get(chrom, []):
-        if bed_start < end and bed_end > start:
-            return color
-    return (1, 1, 1, 0)
-
-
-def draw_bed_track_panel(ax, hor_names, bed_track):
-    n_seq = len(hor_names)
-
-    for i, name in enumerate(hor_names):
-        color = get_bed_track_color(name, bed_track)
-        y_position = n_seq - (i + 1)
-        ax.add_patch(
-            Rectangle(
-                xy=(0, y_position),
-                width=1,
-                height=1,
-                facecolor=color,
-                edgecolor="none",
-            )
-        )
-
-    ax.set_ylim([0, n_seq])
-    ax.set_xlim([0, 1])
-    ax.get_xaxis().set_visible(False)
-    ax.get_yaxis().set_visible(False)
-
-
 def draw_leaf_tip_group_markers(ax, dendr, hor_names, group_to_color):
     xlim = ax.get_xlim()
     marker_width = abs(xlim[0] - xlim[1]) * 0.2
@@ -625,17 +643,18 @@ def draw_leaf_tip_group_markers(ax, dendr, hor_names, group_to_color):
 def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clust, output_prefix, verbose,
                      mutation_img=None, leaf_order_top_to_bottom=None, sequence_group_colors=None,
                      coord_mutation_img=None, coord_hor_names=None, coord_bed_tracks=None,
-                     plot_coord_mutations=False, mutation_width=1, hide_gaps=False):
+                     plot_coord_mutations=False, mutation_width=1, hide_gaps=False,
+                     right_panel_track=False, right_panel_admixture=False, right_panel_order=None):
     output_base, out_dirs = prepare_output_paths(output_prefix)
     if verbose:
         print(datetime.now(), "plotting1")
-
-    fig, ax = plt.subplots(1, 3, figsize=(15, 10), gridspec_kw={"width_ratios": [5, 25, 1]})
 
     sys.setrecursionlimit(max(sys.getrecursionlimit(), len(alignment_list) * 5))
 
     alignment_dict = {i[0]: i[1] for i in alignment_list}
     hor_names = [i[0] for i in alignment_list]
+    fig, ax, summary_axes = create_plot_layout(
+        hor_names, right_panel_track, right_panel_admixture, coord_bed_tracks, right_panel_order)
 
     clusters_input_order = fcluster_horhaps(linkage_matrix, n_clust)
     cluster_ids_input_order, _ = fcluster_labels_to_cluster_ids(clusters_input_order)
@@ -671,8 +690,7 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
 
     gap_regions = get_hidden_gap_regions(alignment_list) if hide_gaps else None
     draw_mutation_panel(ax[1], mutation_img, gap_regions)
-    draw_track_panel(ax[2], hor_names, names_and_group, cluster_id_to_color)
-    set_y_tick_labels(ax[2], alignment_list, plot_seq_names=True)
+    draw_horizontal_summaries(summary_axes, names_and_group, cluster_id_to_color, coord_bed_tracks)
 
     png_path = out_dirs["pngs"] / f"{output_base}_clade_plot.png"
     plt.savefig(png_path, bbox_inches="tight", dpi=700)
@@ -684,10 +702,8 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
         if coord_mutation_img is None:
             coord_mutation_img, _ = build_mutation_image(alignment_list, coord_hor_names, verbose, mutation_width, hide_gaps=hide_gaps)
 
-        bed_tracks = coord_bed_tracks or []
-        n_tracks = 3 + len(bed_tracks)
-        width_ratios = [5, 25, 1] + [1] * len(bed_tracks)
-        fig, ax = plt.subplots(1, n_tracks, figsize=(15 + len(bed_tracks), 10), gridspec_kw={"width_ratios": width_ratios})
+        fig, ax, summary_axes = create_plot_layout(
+            hor_names, right_panel_track, right_panel_admixture, coord_bed_tracks, right_panel_order)
 
         dendrogram(
             linkage_matrix,
@@ -700,11 +716,7 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
             ax=ax[0],
         )
         draw_mutation_panel(ax[1], coord_mutation_img, gap_regions)
-        draw_track_panel(ax[2], coord_hor_names, names_and_group, cluster_id_to_color)
-        set_y_tick_labels(ax[2], [[name, alignment_dict[name]] for name in coord_hor_names], plot_seq_names=True)
-
-        for track_index, (_, bed_track) in enumerate(bed_tracks, start=3):
-            draw_bed_track_panel(ax[track_index], coord_hor_names, bed_track)
+        draw_horizontal_summaries(summary_axes, names_and_group, cluster_id_to_color, coord_bed_tracks)
 
         png_path = out_dirs["pngs"] / f"{output_base}_coord_plot.png"
         plt.savefig(png_path, bbox_inches="tight", dpi=700)
@@ -827,14 +839,39 @@ def main():
     parser.add_argument(
         "--plot_coord_mutations",
         action="store_true",
-        help="Also write a coordinate-sorted mutation plot with the horhap color bar.",
+        help="Also write a coordinate-sorted mutation plot.",
     )
 
     parser.add_argument(
         "--coord_bed",
         action="append",
         default=[],
-        help="Optional BED file to plot as an extra right-side track on the coordinate-sorted mutation plot. Can be used multiple times.",
+        help="Optional BED annotation below each horizontal coordinate track. Requires "
+             "--right-panel-track or --right-panel-both. Can be used multiple times.",
+    )
+
+    parser.add_argument(
+        "--right-panel-track", "--right_panel_track", action="store_true",
+        help="Show horizontal horhap tracks per assembly/chromosome using BED coordinates.",
+    )
+    parser.add_argument(
+        "--right-panel-admixture", "--right_panel_admixture", action="store_true",
+        help="Show horizontal cluster proportions per assembly/chromosome, weighted by HOR count.",
+    )
+    parser.add_argument(
+        "--right-panel-both", "--right_panel_both", action="store_true",
+        help="Stack coordinate tracks above admixture bars under one sample name. Default: no right panel.",
+    )
+
+    order_options = parser.add_mutually_exclusive_group()
+    order_options.add_argument(
+        "--right-panel-order", "--right_panel_order", nargs="+", metavar="CONTIG",
+        help="Order right-panel samples by these exact contig/chromosome names. "
+             "Unlisted samples follow alphabetically; alignment row order is unchanged.",
+    )
+    order_options.add_argument(
+        "--right-panel-order-file", "--right_panel_order_file", metavar="FILE",
+        help="Read right-panel order from a text file with one exact contig/chromosome name per line.",
     )
 
     parser.add_argument(
@@ -858,6 +895,17 @@ def main():
 
     args = parser.parse_args()
     verbose = not args.quiet
+    right_panel_track = args.right_panel_track or args.right_panel_both
+    right_panel_admixture = args.right_panel_admixture or args.right_panel_both
+    right_panel_order = args.right_panel_order
+    if args.right_panel_order_file:
+        try:
+            with open(args.right_panel_order_file) as order_file:
+                right_panel_order = [line.strip() for line in order_file if line.strip()]
+        except OSError as exc:
+            parser.error(f"Cannot read right-panel order file: {exc}")
+    if args.coord_bed and not right_panel_track:
+        parser.error("--coord_bed requires --right-panel-track or --right-panel-both")
 
     if args.mutation_width < 1 or args.mutation_width % 2 == 0:
         parser.error("--mutation_width must be a positive odd integer")
@@ -899,15 +947,14 @@ def main():
 
     coord_hor_names = None
     coord_mutation_img = None
-    coord_bed_tracks = []
-    if args.plot_coord_mutations or args.coord_bed:
+    coord_bed_tracks = read_bed_tracks(args.coord_bed)
+    if args.plot_coord_mutations:
         if verbose:
             print(datetime.now(), "precomputing coordinate-sorted mutation matrix")
         coord_hor_names = sorted(hor_names, key=coord_sort_key)
         coord_mutation_img, _ = build_mutation_image(
             alignment_list, coord_hor_names, verbose, args.mutation_width, hide_gaps=args.hide_gaps
         )
-        coord_bed_tracks = read_bed_tracks(args.coord_bed)
 
     # plot maps of different k (2..20)
     #plot_maps_of_few_k(linkage_matrix, args.output_prefix, verbose)
@@ -929,9 +976,12 @@ def main():
             coord_mutation_img=coord_mutation_img,
             coord_hor_names=coord_hor_names,
             coord_bed_tracks=coord_bed_tracks,
-            plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
+            plot_coord_mutations=args.plot_coord_mutations,
             mutation_width=args.mutation_width,
             hide_gaps=args.hide_gaps,
+            right_panel_track=right_panel_track,
+            right_panel_admixture=right_panel_admixture,
+            right_panel_order=right_panel_order,
         )
 
     elif args.max_horhap_size:
@@ -968,9 +1018,12 @@ def main():
             coord_mutation_img=coord_mutation_img,
             coord_hor_names=coord_hor_names,
             coord_bed_tracks=coord_bed_tracks,
-            plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
+            plot_coord_mutations=args.plot_coord_mutations,
             mutation_width=args.mutation_width,
             hide_gaps=args.hide_gaps,
+            right_panel_track=right_panel_track,
+            right_panel_admixture=right_panel_admixture,
+            right_panel_order=right_panel_order,
         )
 
     else:
@@ -991,9 +1044,12 @@ def main():
                 coord_mutation_img=coord_mutation_img,
                 coord_hor_names=coord_hor_names,
                 coord_bed_tracks=coord_bed_tracks,
-                plot_coord_mutations=args.plot_coord_mutations or bool(args.coord_bed),
+                plot_coord_mutations=args.plot_coord_mutations,
                 mutation_width=args.mutation_width,
                 hide_gaps=args.hide_gaps,
+                right_panel_track=right_panel_track,
+                right_panel_admixture=right_panel_admixture,
+                right_panel_order=right_panel_order,
             )
 
 
