@@ -376,7 +376,7 @@ def get_dendrogram_leaf_order(linkage_matrix):
     return dendr["leaves"][::-1]
 
 
-def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width=1, hide_gaps=False):
+def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width=1, hide_gaps=None):
     """
     Render mutation/gap matrix once as an RGB image in fixed dendrogram order.
     Each mutation is widened symmetrically to mutation_width alignment columns.
@@ -419,8 +419,8 @@ def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_wid
     if mutation_width > 1:
         radius = mutation_width // 2
         original_img = img.copy()
-        if hide_gaps:
-            keep_columns, _ = get_hidden_gap_regions(alignment_list)
+        if hide_gaps is not None and hide_gaps is not False:
+            keep_columns, _ = get_hidden_gap_regions(alignment_list, hide_gaps)
             # Hidden columns must not leave widened gray/color pixels behind.
             original_img[:, ~keep_columns, :] = 1
         for offset in range(-radius, radius + 1):
@@ -436,20 +436,23 @@ def build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_wid
     return img, consensus
 
 
-def get_hidden_gap_regions(alignment_list):
-    """Return a display mask and one marker per run with >=50% gaps.
+def gap_percentage(value):
+    percent = float(value)
+    if not 0 <= percent <= 100:
+        raise argparse.ArgumentTypeError("gap percentage must be between 0 and 100")
+    return percent
 
-    Marker positions are boundaries in the compressed alignment; opacity is
-    scaled nonlinearly from faint (alpha 0.1) at 50% to black at 100%,
-    with alpha ~0.35 at 95%. Marker size grows logarithmically with the
-    number of hidden alignment columns, from 5 to at most 9 points.
-    """
+
+def get_hidden_gap_regions(alignment_list, hide_gaps=True):
+    """Collapse runs of gapped columns matching the requested percentage cutoff."""
+    # Preserve the original boolean API for callers using hide_gaps=True.
+    cutoff = 0.5 if hide_gaps is True else hide_gaps / 100
     gap_counts = np.zeros(len(alignment_list[0][1]), dtype=np.int64)
     for _, seq in alignment_list:
         gap_counts += np.fromiter((base == "-" for base in seq), dtype=bool,
                                   count=len(gap_counts))
     frequencies = gap_counts / len(alignment_list)
-    hidden = frequencies >= 0.5
+    hidden = (gap_counts > 0) & (frequencies >= cutoff)
     boundaries = np.diff(np.r_[False, hidden, False].astype(np.int8))
     starts = np.flatnonzero(boundaries == 1)
     ends = np.flatnonzero(boundaries == -1)
@@ -457,8 +460,8 @@ def get_hidden_gap_regions(alignment_list):
     markers = []
     for start, end in zip(starts, ends):
         frequency = float(frequencies[start:end].mean())
-        scaled_frequency = np.clip((frequency - 0.5) / 0.5, 0.0, 1.0)
-        opacity = float(0.1 + 0.9 * scaled_frequency ** 12)
+        scaled = (frequency - cutoff) / (1 - cutoff) if cutoff < 1 else 1.0
+        opacity = float(0.1 + 0.9 * np.clip(scaled, 0, 1) ** 12)
         gap_length = int(end - start)
         marker_size = float(5.0 + min(4.0, np.log10(gap_length) * 2.0))
         markers.append((int(visible_before[start]), opacity, marker_size))
@@ -643,7 +646,7 @@ def draw_leaf_tip_group_markers(ax, dendr, hor_names, group_to_color):
 def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clust, output_prefix, verbose,
                      mutation_img=None, leaf_order_top_to_bottom=None, sequence_group_colors=None,
                      coord_mutation_img=None, coord_hor_names=None, coord_bed_tracks=None,
-                     plot_coord_mutations=False, mutation_width=1, hide_gaps=False,
+                     plot_coord_mutations=False, mutation_width=1, hide_gaps=None,
                      right_panel_track=False, right_panel_admixture=False, right_panel_order=None):
     output_base, out_dirs = prepare_output_paths(output_prefix)
     if verbose:
@@ -688,7 +691,7 @@ def process_and_plot(alignment_list, linkage_matrix, y_full, name_to_idx, n_clus
         hor_names_sorted = [hor_names[i] for i in leaf_order_top_to_bottom]
         mutation_img, _ = build_mutation_image(alignment_list, hor_names_sorted, verbose, mutation_width, hide_gaps=hide_gaps)
 
-    gap_regions = get_hidden_gap_regions(alignment_list) if hide_gaps else None
+    gap_regions = get_hidden_gap_regions(alignment_list, hide_gaps) if hide_gaps is not None and hide_gaps is not False else None
     draw_mutation_panel(ax[1], mutation_img, gap_regions)
     draw_horizontal_summaries(summary_axes, names_and_group, cluster_id_to_color, coord_bed_tracks)
 
@@ -882,15 +885,11 @@ def main():
     )
 
     parser.add_argument(
-        "--hide_gaps", "--hide-gaps",
-        action="store_true",
-        help="Hide plot columns with gaps in at least 50%% of sequences; mark each "
-             "consecutive hidden region with one triangle (nonlinear opacity: faint at "
-             "50%%, ~35%% opaque at 95%%, black at 100%%; size grows logarithmically "
-             "with gap length, from 5 to 9 points). "
-             "Only affects plots, not clustering or exported sequences.",
+        "--hide_gaps", "--hide-gaps", nargs="?", const=50.0, type=gap_percentage,
+        metavar="PERCENT",
+        help="Collapse gapped plot columns at or above PERCENT (0–100, default 50 "
+             "when supplied without a value). One triangle marks each run.",
     )
-
     parser.add_argument("-q", "--quiet", action="store_true", help="Turn off logs (verbosity ON by default)")
 
     args = parser.parse_args()
